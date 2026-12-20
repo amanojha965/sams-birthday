@@ -1,7 +1,7 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useScroll, useTransform } from 'framer-motion';
 import { ArrowUp } from 'lucide-react';
-import { AUDIO_CONFIG, FOOTER_CONTENT, GALLERY_CONTENT } from './data/birthdayContent';
+import { FOOTER_CONTENT, GALLERY_CONTENT } from './data/birthdayContent';
 import useReducedMotion from './hooks/useReducedMotion';
 import IntroScreen from './components/IntroScreen';
 import BirthdayReveal from './components/BirthdayReveal';
@@ -51,24 +51,20 @@ function BackgroundParallax({ isWarmMode }) {
 
 export function App() {
   const prefersReducedMotion = useReducedMotion();
+  const musicControllerRef = useRef(null);
   const [hasOpenedSurprise, setHasOpenedSurprise] = useState(false);
   const [selectedPhotoIndex, setSelectedPhotoIndex] = useState(null);
   const [isEnvelopeOpen, setIsEnvelopeOpen] = useState(false);
-
-  // Audio state (attempts autoplay on load, unlocks seamlessly on first interaction if browser blocks)
-  const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
-  const [volume, setVolume] = useState(AUDIO_CONFIG.defaultVolume);
-  const [hasUserPausedMusic, setHasUserPausedMusic] = useState(false);
 
   const handleOpenSurprise = useCallback(() => {
     soundEffects.playSparkle(isMuted);
-    if (!hasUserPausedMusic && !isMuted) {
-      setIsPlaying(true);
+    if (musicControllerRef.current) {
+      musicControllerRef.current.resumeIfPreviouslyEnabled();
     }
     setHasOpenedSurprise(true);
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [isMuted, hasUserPausedMusic]);
+  }, [isMuted]);
 
   const handleContinueFromReveal = useCallback(() => {
     soundEffects.playSparkle(isMuted);
@@ -99,25 +95,6 @@ export function App() {
     },
     [isMuted]
   );
-
-  const handleTogglePlay = useCallback(() => {
-    setIsPlaying((prev) => {
-      const next = !prev;
-      setHasUserPausedMusic(!next);
-      return next;
-    });
-  }, []);
-
-  const handleToggleMute = useCallback(() => {
-    setIsMuted((prev) => !prev);
-  }, []);
-
-  const handleVolumeChange = useCallback((nextVolume) => {
-    setVolume(nextVolume);
-    if (nextVolume > 0) {
-      setIsMuted(false);
-    }
-  }, []);
 
   const scrollToTop = () => {
     window.scrollTo({ top: 0, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
@@ -188,15 +165,8 @@ export function App() {
           onSelectIndex={setSelectedPhotoIndex}
         />
 
-        {/* Background Music & SFX Controller */}
-        <MusicController
-          isPlaying={isPlaying}
-          isMuted={isMuted}
-          volume={volume}
-          onTogglePlay={handleTogglePlay}
-          onToggleMute={handleToggleMute}
-          onVolumeChange={handleVolumeChange}
-        />
+        {/* Persistent Background Music & SFX Controller */}
+        <MusicController ref={musicControllerRef} onMutedChange={setIsMuted} />
       </div>
     </MotionConfig>
   );

@@ -1,9 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Music, Pause, Play, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
+import { Disc3, Music, Pause, Play, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react';
 import { AUDIO_CONFIG } from '../data/birthdayContent';
+import useReducedMotion from '../hooks/useReducedMotion';
+
+const MUSIC_STORAGE_KEY = 'musicEnabled';
 
 let sharedSfxContext = null;
+let globalAudioInstance = null;
+let hasAttemptedInitialLoad = false;
 
 function getSfxContext() {
   if (typeof window === 'undefined') return null;
@@ -16,6 +21,40 @@ function getSfxContext() {
     sharedSfxContext.resume().catch(() => {});
   }
   return sharedSfxContext;
+}
+
+/**
+ * Single global HTMLAudioElement shared across the entire application lifecycle.
+ * Prevents duplicate audio tracks and preserves continuous playback across views.
+ */
+function getGlobalAudio() {
+  if (typeof window === 'undefined') return null;
+  if (!globalAudioInstance) {
+    const audio = new Audio(AUDIO_CONFIG.src);
+    audio.loop = true;
+    audio.preload = 'auto';
+    audio.setAttribute('playsinline', '');
+    globalAudioInstance = audio;
+  }
+  return globalAudioInstance;
+}
+
+function readMusicPreference() {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(MUSIC_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeMusicPreference(enabled) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MUSIC_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
 }
 
 /**
@@ -50,7 +89,6 @@ export const soundEffects = {
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    // Soft airy puff followed by warm wish chime
     const bufferSize = Math.floor(ctx.sampleRate * 0.35);
     const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
     const data = buffer.getChannelData(0);
@@ -72,7 +110,6 @@ export const soundEffects = {
     noiseGain.connect(ctx.destination);
     noise.start(now);
 
-    // Chime right after blow
     [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -111,164 +148,349 @@ export const soundEffects = {
 };
 
 /**
- * Floating glassmorphic music & volume controller.
- * Attempts autoplay on page load with smooth fade-in, and falls back seamlessly
- * to starting on the very first touch/click anywhere if the browser blocks autoplay.
+ * Persistent global background music controller with autoplay, localStorage preference
+ * (`musicEnabled`), graceful autoplay-blocked prompts, rotating disc, equalizer,
+ * smooth fade-in, mute/unmute, and volume slider.
  */
-export function MusicController({
-  isPlaying,
-  isMuted,
-  volume,
-  onTogglePlay,
-  onToggleMute,
-  onVolumeChange,
-}) {
-  const controllerRef = useRef(null);
-  const audioRef = useRef(null);
+export const MusicController = forwardRef(function MusicController(
+  { onMutedChange },
+  ref
+) {
+  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotionRef = useRef(prefersReducedMotion);
+  prefersReducedMotionRef.current = prefersReducedMotion;
+
   const fadeRafRef = useRef(null);
+  const targetVolumeRef = useRef(AUDIO_CONFIG.defaultVolume);
+  const isFadingRef = useRef(false);
+
+  const [isPlaying, setIsPlaying] = useState(() => {
+    const audio = getGlobalAudio();
+    return audio ? !audio.paused : false;
+  });
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(AUDIO_CONFIG.defaultVolume);
   const [showSlider, setShowSlider] = useState(false);
-  const [awaitingGesture, setAwaitingGesture] = useState(false);
-  const volumeRef = useRef(volume);
-  const isMutedRef = useRef(isMuted);
+  // 'initial' = blocked on first visit (minimal card); 'reload' = blocked after reload (small floating button); null = hidden
+  const [blockedPrompt, setBlockedPrompt] = useState(null);
+  const [audioError, setAudioError] = useState(false);
 
-  volumeRef.current = volume;
-  isMutedRef.current = isMuted;
-
-  const startFadeIn = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-
+  const cancelFade = useCallback(() => {
     if (fadeRafRef.current) {
       window.cancelAnimationFrame(fadeRafRef.current);
+      fadeRafRef.current = null;
     }
+    isFadingRef.current = false;
+  }, []);
 
-    const targetVol = isMutedRef.current ? 0 : volumeRef.current;
-    audio.volume = 0;
+  const runFadeIn = useCallback(
+    (audio) => {
+      cancelFade();
+      const target = targetVolumeRef.current;
 
-    const startTime = performance.now();
-    const duration = 1500;
-    const fadeIn = (now) => {
-      const activeAudio = audioRef.current;
-      if (!activeAudio || activeAudio.paused) return;
-      const progress = Math.min((now - startTime) / duration, 1);
-      const currentTarget = isMutedRef.current ? 0 : volumeRef.current;
-      activeAudio.volume = currentTarget * progress;
-      if (progress < 1) {
-        fadeRafRef.current = window.requestAnimationFrame(fadeIn);
-      }
-    };
-
-    if (targetVol > 0) {
-      fadeRafRef.current = window.requestAnimationFrame(fadeIn);
-    } else {
-      audio.volume = 0;
-    }
-  };
-
-  const attemptPlay = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    audio.muted = isMutedRef.current;
-    audio.volume = 0;
-
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise
-        .then(() => {
-          setAwaitingGesture(false);
-          startFadeIn();
-        })
-        .catch(() => {
-          // Browser blocked unmuted autoplay until first user gesture
-          setAwaitingGesture(true);
-        });
-    } else {
-      setAwaitingGesture(false);
-      startFadeIn();
-    }
-  };
-
-  // Sync play/pause state & attempt autoplay on initial load
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return undefined;
-
-    if (fadeRafRef.current) {
-      window.cancelAnimationFrame(fadeRafRef.current);
-    }
-
-    if (isPlaying) {
-      attemptPlay();
-    } else {
-      setAwaitingGesture(false);
-      audio.pause();
-    }
-
-    return () => {
-      if (fadeRafRef.current) {
-        window.cancelAnimationFrame(fadeRafRef.current);
-      }
-    };
-  }, [isPlaying]);
-
-  // If browser blocked autoplay on load, unlock playback on the very first touch/click/key
-  useEffect(() => {
-    if (!isPlaying || !awaitingGesture) return undefined;
-
-    let unlocked = false;
-    const handleFirstGesture = (event) => {
-      if (unlocked) return;
-      if (controllerRef.current && controllerRef.current.contains(event.target)) {
+      if (prefersReducedMotionRef.current || target <= 0) {
+        audio.volume = target;
         return;
       }
-      unlocked = true;
-      window.removeEventListener('pointerdown', handleFirstGesture, true);
-      window.removeEventListener('touchstart', handleFirstGesture, true);
-      window.removeEventListener('keydown', handleFirstGesture, true);
-      window.removeEventListener('click', handleFirstGesture, true);
-      attemptPlay();
+
+      isFadingRef.current = true;
+      audio.volume = 0;
+      const startTime = performance.now();
+      const durationMs = 1500;
+
+      const tick = (now) => {
+        if (!isFadingRef.current || audio.paused) {
+          isFadingRef.current = false;
+          return;
+        }
+        const progress = Math.min((now - startTime) / durationMs, 1);
+        audio.volume = targetVolumeRef.current * progress;
+        if (progress < 1) {
+          fadeRafRef.current = window.requestAnimationFrame(tick);
+        } else {
+          isFadingRef.current = false;
+          fadeRafRef.current = null;
+        }
+      };
+
+      fadeRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [cancelFade]
+  );
+
+  const startPlayback = useCallback(
+    ({ resetToStart = false, persistPreference = false } = {}) => {
+      const audio = getGlobalAudio();
+      if (!audio) return;
+
+      if (resetToStart) {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Ignore seek error before metadata loads
+        }
+      }
+
+      audio.loop = true;
+      if (persistPreference) {
+        writeMusicPreference(true);
+      }
+
+      if (!prefersReducedMotionRef.current && targetVolumeRef.current > 0) {
+        isFadingRef.current = true;
+        audio.volume = 0;
+      } else {
+        audio.volume = targetVolumeRef.current;
+      }
+
+      const playAttempt = audio.play();
+      if (playAttempt && typeof playAttempt.then === 'function') {
+        playAttempt
+          .then(() => {
+            setAudioError(false);
+            setBlockedPrompt(null);
+            setIsPlaying(true);
+            runFadeIn(audio);
+          })
+          .catch(() => {
+            isFadingRef.current = false;
+            audio.volume = targetVolumeRef.current;
+            setIsPlaying(false);
+            const savedPref = readMusicPreference();
+            setBlockedPrompt(savedPref === 'true' ? 'reload' : 'initial');
+          });
+      } else {
+        setBlockedPrompt(null);
+        setIsPlaying(true);
+        runFadeIn(audio);
+      }
+    },
+    [runFadeIn]
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      resumeIfPreviouslyEnabled() {
+        const audio = getGlobalAudio();
+        if (!audio || !audio.paused) return;
+        if (readMusicPreference() === 'true') {
+          startPlayback({ resetToStart: false });
+        }
+      },
+    }),
+    [startPlayback]
+  );
+
+  // Sync audio events and handle initial page-load / reload autoplay once
+  useEffect(() => {
+    const audio = getGlobalAudio();
+    if (!audio) return undefined;
+
+    const handlePlay = () => {
+      setIsPlaying((prev) => (prev ? prev : true));
+      setBlockedPrompt((prev) => (prev ? null : prev));
     };
 
-    window.addEventListener('pointerdown', handleFirstGesture, { capture: true, passive: true });
-    window.addEventListener('touchstart', handleFirstGesture, { capture: true, passive: true });
-    window.addEventListener('keydown', handleFirstGesture, { capture: true, passive: true });
-    window.addEventListener('click', handleFirstGesture, { capture: true, passive: true });
+    const handlePause = () => {
+      cancelFade();
+      setIsPlaying((prev) => (prev ? false : prev));
+    };
+
+    const handleVolumeChange = () => {
+      setIsMuted((prev) => (prev !== audio.muted ? audio.muted : prev));
+      if (!isFadingRef.current) {
+        targetVolumeRef.current = audio.volume;
+        setVolume((prev) => (Math.abs(prev - audio.volume) > 0.005 ? audio.volume : prev));
+      }
+    };
+
+    const handleError = () => {
+      cancelFade();
+      setAudioError(true);
+      setIsPlaying(false);
+    };
+
+    audio.addEventListener('play', handlePlay);
+    audio.addEventListener('pause', handlePause);
+    audio.addEventListener('volumechange', handleVolumeChange);
+    audio.addEventListener('error', handleError);
+
+    if (!hasAttemptedInitialLoad) {
+      hasAttemptedInitialLoad = true;
+      const savedPref = readMusicPreference();
+
+      // Autoplay on first visit (null) or when visitor previously enabled music ('true')
+      if (savedPref === null || savedPref === 'true') {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Ignore seek before metadata loads
+        }
+
+        if (!prefersReducedMotionRef.current && targetVolumeRef.current > 0) {
+          isFadingRef.current = true;
+          audio.volume = 0;
+        } else {
+          audio.volume = targetVolumeRef.current;
+        }
+
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              setIsPlaying(true);
+              setBlockedPrompt(null);
+              runFadeIn(audio);
+            })
+            .catch(() => {
+              isFadingRef.current = false;
+              audio.volume = targetVolumeRef.current;
+              setIsPlaying(false);
+              setBlockedPrompt(savedPref === 'true' ? 'reload' : 'initial');
+            });
+        }
+      }
+    } else {
+      setIsPlaying(!audio.paused);
+      setIsMuted(audio.muted);
+    }
 
     return () => {
-      window.removeEventListener('pointerdown', handleFirstGesture, true);
-      window.removeEventListener('touchstart', handleFirstGesture, true);
-      window.removeEventListener('keydown', handleFirstGesture, true);
-      window.removeEventListener('click', handleFirstGesture, true);
+      audio.removeEventListener('play', handlePlay);
+      audio.removeEventListener('pause', handlePause);
+      audio.removeEventListener('volumechange', handleVolumeChange);
+      audio.removeEventListener('error', handleError);
+      cancelFade();
     };
-  }, [isPlaying, awaitingGesture]);
+  }, [cancelFade, runFadeIn]);
 
-  // Live volume / mute updates
-  useEffect(() => {
-    const audio = audioRef.current;
+  const handleActivateFromPrompt = () => {
+    const audio = getGlobalAudio();
     if (!audio) return;
-    audio.muted = isMuted;
-    if (isPlaying && !audio.paused) {
-      audio.volume = isMuted ? 0 : volume;
+    if (audio.muted) {
+      audio.muted = false;
+      setIsMuted(false);
+      if (onMutedChange) onMutedChange(false);
     }
-  }, [isMuted, volume, isPlaying]);
-
-  const handlePlayButtonClick = () => {
-    if (isPlaying && awaitingGesture) {
-      attemptPlay();
-      return;
-    }
-    onTogglePlay();
+    startPlayback({ resetToStart: audio.currentTime === 0, persistPreference: true });
   };
 
-  const isActuallyPlaying = isPlaying && !awaitingGesture;
+  const handleTogglePlay = () => {
+    const audio = getGlobalAudio();
+    if (!audio) return;
+
+    if (audio.paused) {
+      if (audio.muted && volume > 0) {
+        audio.muted = false;
+        setIsMuted(false);
+        if (onMutedChange) onMutedChange(false);
+      }
+      startPlayback({ resetToStart: false, persistPreference: true });
+    } else {
+      cancelFade();
+      audio.pause();
+      writeMusicPreference(false);
+      setBlockedPrompt(null);
+    }
+  };
+
+  const handleToggleMute = () => {
+    const audio = getGlobalAudio();
+    if (!audio) return;
+    const nextMuted = !audio.muted;
+    audio.muted = nextMuted;
+    setIsMuted(nextMuted);
+    if (onMutedChange) {
+      onMutedChange(nextMuted);
+    }
+  };
+
+  const handleSliderChange = (event) => {
+    const audio = getGlobalAudio();
+    if (!audio) return;
+    const nextVolume = parseFloat(event.target.value);
+    cancelFade();
+    targetVolumeRef.current = nextVolume;
+    audio.volume = nextVolume;
+    setVolume(nextVolume);
+
+    if (nextVolume > 0 && audio.muted) {
+      audio.muted = false;
+      setIsMuted(false);
+      if (onMutedChange) onMutedChange(false);
+    }
+  };
 
   return (
-    <div ref={controllerRef} className="fixed bottom-4 right-4 z-40 sm:bottom-6 sm:right-6">
-      <audio ref={audioRef} src={AUDIO_CONFIG.src} autoPlay loop preload="auto" playsInline />
+    <>
+      {/* Minimal animated activation overlay when autoplay is blocked on first visit */}
+      <AnimatePresence>
+        {blockedPrompt === 'initial' && !isPlaying && !audioError && (
+          <motion.div
+            key="music-activation-overlay"
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.96 }}
+            transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+            className="fixed inset-x-4 bottom-20 z-50 mx-auto max-w-sm sm:bottom-24"
+          >
+            <div className="relative rounded-3xl border border-white/80 bg-warm-cream/95 px-6 py-5 text-center shadow-[0_14px_38px_rgba(232,160,191,0.55),0_0_26px_rgba(248,200,220,0.65)] backdrop-blur-xl">
+              <button
+                type="button"
+                onClick={() => setBlockedPrompt(null)}
+                aria-label="Dismiss music prompt"
+                className="absolute right-3 top-3 flex h-7 w-7 items-center justify-center rounded-full text-deep-rose/55 transition hover:bg-blush-pink/40 hover:text-deep-rose"
+              >
+                <X className="h-4 w-4" />
+              </button>
 
-      <div className="relative flex flex-col items-end gap-2">
-        {/* Popover volume slider */}
+              <div className="mx-auto mb-2.5 flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-blush-pink to-pastel-lavender text-deep-rose shadow-sm">
+                <Music className="h-4 w-4" />
+              </div>
+
+              <p className="font-display text-base font-medium text-deep-rose sm:text-[17px]">
+                A little music makes everything more magical. 🎵
+              </p>
+
+              <motion.button
+                type="button"
+                onClick={handleActivateFromPrompt}
+                whileHover={prefersReducedMotion ? undefined : { scale: 1.03, y: -1 }}
+                whileTap={{ scale: 0.95 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 20 }}
+                className="mt-4 inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-r from-deep-rose via-[#8A3659] to-deep-rose px-5 py-2.5 text-sm font-medium text-warm-cream shadow-[0_8px_22px_rgba(232,160,191,0.6)] transition hover:shadow-glow"
+              >
+                <span>Turn On the Music ❤️</span>
+              </motion.button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Bottom-right Floating Music Controller */}
+      <div className="fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5 sm:bottom-6 sm:right-6">
+        {/* Small floating activation button when autoplay is blocked after page reload */}
+        <AnimatePresence>
+          {blockedPrompt === 'reload' && !isPlaying && !audioError && (
+            <motion.button
+              key="music-reload-resume-btn"
+              type="button"
+              onClick={handleActivateFromPrompt}
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.92 }}
+              whileHover={prefersReducedMotion ? undefined : { scale: 1.04 }}
+              whileTap={{ scale: 0.94 }}
+              className="inline-flex items-center gap-2 rounded-full border border-white/80 bg-gradient-to-r from-deep-rose to-[#8A3659] px-4 py-2 text-xs font-medium text-warm-cream shadow-[0_10px_28px_rgba(232,160,191,0.65)]"
+            >
+              <Music className="h-3.5 w-3.5 text-champagne-gold" />
+              <span>Turn On the Music ❤️</span>
+            </motion.button>
+          )}
+        </AnimatePresence>
+
+        {/* Expandable Volume Slider Popover */}
         <AnimatePresence>
           {showSlider && (
             <motion.div
@@ -276,7 +498,7 @@ export function MusicController({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.94 }}
               transition={{ duration: 0.2 }}
-              className="flex items-center gap-3 rounded-2xl border border-white/70 bg-warm-cream/90 px-4 py-2.5 shadow-dreamy backdrop-blur-md"
+              className="flex items-center gap-3 rounded-2xl border border-white/80 bg-warm-cream/95 px-4 py-2.5 shadow-[0_10px_30px_rgba(232,160,191,0.5)] backdrop-blur-md"
             >
               <span className="text-[11px] font-medium uppercase tracking-wider text-deep-rose/70">
                 Volume
@@ -287,7 +509,7 @@ export function MusicController({
                 max="1"
                 step="0.02"
                 value={isMuted ? 0 : volume}
-                onChange={(e) => onVolumeChange(parseFloat(e.target.value))}
+                onChange={handleSliderChange}
                 aria-label="Music volume"
                 className="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-blush-pink accent-deep-rose"
               />
@@ -298,51 +520,87 @@ export function MusicController({
           )}
         </AnimatePresence>
 
-        {/* Main glassmorphic pill */}
+        {/* Main Glassmorphic Controller Pill with Glowing Pink Shadow */}
         <motion.div
           initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5, delay: 0.3 }}
-          className="flex items-center gap-1.5 rounded-full border border-white/75 bg-warm-cream/80 p-1.5 shadow-dreamy backdrop-blur-md"
+          transition={{ duration: 0.5, delay: 0.25 }}
+          className="flex items-center gap-1.5 rounded-full border border-white/85 bg-warm-cream/85 p-1.5 shadow-[0_12px_32px_rgba(232,160,191,0.55),0_0_24px_rgba(248,200,220,0.65)] backdrop-blur-md"
         >
-          {/* Play / Pause */}
+          {/* Rotating Music Disc + Play/Pause + Status + Equalizer */}
           <motion.button
             type="button"
-            whileTap={{ scale: 0.92 }}
-            onClick={handlePlayButtonClick}
-            aria-label={isActuallyPlaying ? 'Pause background music' : 'Play background music'}
-            className="flex items-center gap-2 rounded-full bg-gradient-to-r from-blush-pink/80 to-pastel-lavender/75 px-3 py-1.5 text-xs font-medium text-deep-rose transition hover:from-blush-pink hover:to-pastel-lavender"
+            whileTap={{ scale: 0.94 }}
+            onClick={handleTogglePlay}
+            aria-label={isPlaying ? 'Pause background music' : 'Play background music'}
+            className="flex items-center gap-2 rounded-full bg-gradient-to-r from-blush-pink/85 to-pastel-lavender/80 px-2.5 py-1.5 text-xs font-medium text-deep-rose transition hover:from-blush-pink hover:to-pastel-lavender sm:px-3"
           >
-            {isActuallyPlaying ? (
-              <Pause className="h-3.5 w-3.5" />
+            {/* Rotating disc */}
+            <motion.span
+              animate={
+                isPlaying && !prefersReducedMotion
+                  ? { rotate: 360 }
+                  : { rotate: 0 }
+              }
+              transition={
+                isPlaying && !prefersReducedMotion
+                  ? { duration: 4.5, repeat: Infinity, ease: 'linear' }
+                  : { duration: 0.3 }
+              }
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-deep-rose/90 text-champagne-gold shadow-sm"
+              aria-hidden="true"
+            >
+              <Disc3 className="h-4 w-4" />
+            </motion.span>
+
+            {/* Play / Pause Icon */}
+            {isPlaying ? (
+              <Pause className="h-3.5 w-3.5 shrink-0" />
             ) : (
-              <Play className="h-3.5 w-3.5 fill-current" />
+              <Play className="h-3.5 w-3.5 shrink-0 fill-current" />
             )}
-            <span className="hidden sm:inline">
-              {isActuallyPlaying
-                ? AUDIO_CONFIG.trackTitle
-                : awaitingGesture
-                ? 'Tap anywhere for music'
-                : 'Play Music'}
+
+            {/* Status label */}
+            <span className="whitespace-nowrap text-[11px] sm:text-xs">
+              {audioError
+                ? 'Audio Unavailable'
+                : isPlaying
+                ? 'Now Playing ♫'
+                : 'Music Paused'}
             </span>
-            {awaitingGesture && (
-              <span className="inline text-[11px] sm:hidden">Tap for music</span>
-            )}
-            {isActuallyPlaying && !isMuted && (
-              <span className="flex items-end gap-[2px]" aria-hidden="true">
-                <span className="h-2 w-[2px] animate-pulse rounded-full bg-deep-rose/75" />
-                <span className="h-3 w-[2px] animate-pulse rounded-full bg-deep-rose/75 [animation-delay:150ms]" />
-                <span className="h-1.5 w-[2px] animate-pulse rounded-full bg-deep-rose/75 [animation-delay:300ms]" />
+
+            {/* Animated Equalizer while playing */}
+            {isPlaying && !isMuted && (
+              <span className="flex h-3.5 items-end gap-[2px] pl-0.5" aria-hidden="true">
+                {[0, 1, 2, 3].map((barIdx) => (
+                  <motion.span
+                    key={barIdx}
+                    animate={
+                      prefersReducedMotion
+                        ? undefined
+                        : {
+                            scaleY: [0.35, 1, 0.45, 0.85, 0.35],
+                          }
+                    }
+                    transition={{
+                      duration: 0.9 + barIdx * 0.14,
+                      repeat: Infinity,
+                      ease: 'easeInOut',
+                      delay: barIdx * 0.12,
+                    }}
+                    style={{ originY: 1 }}
+                    className="h-3 w-[2.5px] rounded-full bg-deep-rose/80"
+                  />
+                ))}
               </span>
             )}
-            {!isActuallyPlaying && !awaitingGesture && <Music className="h-3.5 w-3.5 sm:hidden" />}
           </motion.button>
 
           {/* Mute / Unmute */}
           <motion.button
             type="button"
             whileTap={{ scale: 0.9 }}
-            onClick={onToggleMute}
+            onClick={handleToggleMute}
             aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
             className="flex h-8 w-8 items-center justify-center rounded-full text-deep-rose/80 transition hover:bg-blush-pink/40 hover:text-deep-rose"
           >
@@ -370,8 +628,8 @@ export function MusicController({
           </motion.button>
         </motion.div>
       </div>
-    </div>
+    </>
   );
-}
+});
 
 export default MusicController;
